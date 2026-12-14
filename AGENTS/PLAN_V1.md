@@ -2,9 +2,25 @@
 
 > Keeping family food alive: recipes, traditions, stories.
 
-- **Status:** Draft v1, revised after architecture review. No code has been written yet.
+- **Status:** Draft v1.2. Revised after architecture review and two rounds of decisions. No code has been written yet.
 - **Date:** 2026-12-14
 - **System class:** A private family tool with fewer than 25 users, all on iPhone. Downtime is annoying, not catastrophic. The goals, in order, are low cost, simplicity, and learning AWS serverless.
+
+### Decisions locked
+
+| Topic | Decision |
+|---|---|
+| AWS region | `us-east-2` (Ohio). Bedrock models are called through the US inference profile. |
+| Bundle ID | `com.edkiernan.radici` for now. It becomes permanent after the first build upload to App Store Connect. |
+| Sign in with Apple Services ID | `com.edkiernan.radici.auth` |
+| Recipe fidelity | The scanner only transcribes and formats. It never corrects, improves, or fills in anything (see 4.3). |
+| Textures | Hybrid: start with CC0 (public domain) textures behind theme tokens, then swap in photographed family paper later (see 4.9). |
+| Share links | No special hiding of living people's details. A shared recipe page shows only the recipe and its linked people, places, and traditions. |
+| When a member leaves | They choose: transfer everything they added to another app user, or take it with them. Anything other members still use is always kept and handed to a manager, even when the leaver chooses to take their additions. The rest goes to the trash for 30 days, then is purged. See 4.1. |
+| When a manager removes a user | Transfer only, for now. The manager picks who receives the user's additions (default: the manager). Removal never deletes content. |
+| Joining a family | A joining user can link to an existing person profile in the family (for example, a relative someone already added), or create a new one. See 4.1. |
+| Who can delete | The person who added an item, or any manager. Deleted items go to a trash and can be restored for 30 days, then are permanently removed (see 4.10). |
+| Roles | App users are either `member` or `manager`. Managers run the family (invites, removing users, settings). Family members who are not on the app (for example deceased relatives) are people profiles, not users. |
 
 ## 1. Vision
 
@@ -50,6 +66,11 @@ Radici (Italian for "roots") is an iPhone-first app, with a lightweight web comp
 | 8 | **Scanning stays asynchronous** (upload → S3 event → Lambda → app polls for the result). | API Gateway HTTP API calls time out at 30 seconds, and AI calls on large images can come close to that. Asynchronous processing avoids flaky timeouts. |
 | 9 | **The scanner flags unreadable words as `[?]` and the user must review every scan.** | AI models can "fill in" illegible handwriting with a plausible guess. Family recipes need to be faithful to the original. |
 | 10 | **Added a "Deferred" section with a trigger for each item** (Section 9). | Makes clear what is deliberately left out of the MVP, and when to revisit it. |
+| 11 | **The model stores a verbatim `rawTranscription` that is never edited**, and the structured fields are derived from it. | Keeps an exact record of what the model read, so any drift in the editable recipe can be checked. Supports the "transcribe only" rule. |
+| 12 | **Delete by the creator or a manager, with a 30-day trash and a daily purge job.** A scheduled Lambda permanently removes expired items and their images. | Matches the "you can delete what you added, managers can delete anything" rule while still protecting against accidents. See 4.10. |
+| 13 | **Region is `us-east-2`, and Bedrock is called through the US inference profile.** | Verified: Haiku 5.5, Sonnet 5.5, Haiku 4.5 and Nova are usable from Ohio through the US profile. The Lambda role needs permission on both the profile and the underlying models. |
+| 14 | **People and app users are separate things.** A *person* is a profile in the family's book (Nana, a deceased uncle). An *app user* has a sign-in and a role. An app user is linked to a person profile; many people are never users. | Lets the family include relatives who cannot use the app, while keeping permissions simple. See 4.1 and 4.4. |
+| 15 | **Joining links to an existing profile, and leaving never breaks other people's links.** A joiner claims an existing profile or creates one. A leaver who takes their additions still leaves behind anything others use, handed to a manager. | Avoids duplicate people when a relative was already added, and means nobody's recipe loses its "from" person or place because someone left. See 4.1. |
 
 ## 3. Core architecture
 
@@ -71,12 +92,16 @@ graph LR
     subgraph Compute
         API[Lambda: API handlers<br/>TypeScript]
         Scan[Lambda: scan processor]
+        Purge[Lambda: daily purge]
     end
     subgraph Data
         DDB[(DynamoDB<br/>single table, on-demand)]
         S3[(S3 private bucket<br/>scans + photos)]
-        Bedrock[Bedrock<br/>Claude Haiku vision]
+        Bedrock[Bedrock<br/>Claude Haiku vision<br/>US inference profile]
     end
+    Sched[EventBridge Scheduler<br/>daily] --> Purge
+    Purge -- remove expired trash --> DDB
+    Purge -- delete all versions --> S3
     AppleID --> Cognito
     iOS -- sign-in page --> Cognito
     Web -- sign-in page --> Cognito
@@ -120,8 +145,8 @@ sequenceDiagram
     U->>S3: PUT each page (scans/{fid}/{scanId}/{n}.jpg)
     S3->>SP: ObjectCreated (last page)
     SP->>D: ScanJob status=processing
-    SP->>B: images + prompt (JSON schema)
-    B-->>SP: {title, ingredients[], steps[], notes, uncertain[]}
+    SP->>B: images + prompt (transcribe-only, JSON schema)
+    B-->>SP: {rawTranscription, title, ingredients[], steps[], notes, uncertain[]}
     SP->>D: ScanJob status=ready, draft
     loop every 2s, up to ~60s
         U->>API: GET /families/{fid}/scans/{scanId}
@@ -153,6 +178,9 @@ sequenceDiagram
     API->>D: upsert USER#sub
     U->>API: POST /invites/{code}/accept
     API->>D: check invite valid → put Membership (transaction) → mark invite used
+    U->>API: GET /families/{fid}/book (profiles with no app user)
+    U->>API: PUT /families/{fid}/members/me/profile {personId} or {create}
+    API->>D: link profile (conditional: not already linked) → set Membership.personId
 ```
 
 ### Deployment topology
@@ -164,8 +192,8 @@ graph TB
         CDK[cdk deploy]
         EAS[eas build / Xcode]
     end
-    subgraph AWS us-east-1
-        Stack[RadiciStack<br/>Cognito, HTTP API, Lambdas,<br/>DynamoDB, S3, CloudFront, Budgets]
+    subgraph AWS us-east-2
+        Stack[RadiciStack<br/>Cognito, HTTP API, Lambdas,<br/>DynamoDB, S3, CloudFront, Scheduler, Budgets]
     end
     subgraph Apple
         TF[TestFlight<br/>external testers]
@@ -182,13 +210,86 @@ There is one AWS account and one stage (`prod`) to start with. A `dev` stage can
 
 - Sign in with Apple only, through Cognito (Essentials tier, which includes 10,000 free monthly active users).
 - A `User` record is created on first sign-in from the Cognito user ID (`sub`).
-- Any user can create a family, and the creator becomes its **admin**.
-- Admins create invite codes for joining:
+- Any user can create a family, and the creator becomes its **manager**.
+- Managers create invite codes for joining:
   - single-use, expiring after 7 days by default
   - shared as a deep link (`radici://join/{code}`) or a web URL
-- Admins can remove members. At least one admin must always remain.
-- Users can belong to many families. The home screen is a "bookshelf" of leather-bound family books, and tapping one switches families.
-- **Roles:** `admin` and `member`. Every member can create and edit any recipe, person, tradition, or place in the family. Admins can also manage members, invites, and family settings.
+- Users can belong to many families. The home screen is a "bookshelf" of leather-bound family books, and tapping one switches families. Managers also see a "Recently deleted" section there, listing families they deleted in the last 30 days, which they can restore.
+
+**Terms used in this plan**
+
+| Term | Meaning |
+|---|---|
+| **Family member** | Anyone in the family's book: a living relative on the app, or someone who cannot be on the app, such as a deceased grandparent. Each one is a *person profile* (4.4). |
+| **App user** | A family member who has signed in and joined through an invite. Every app user is linked to one person profile, either an existing one they claim or a new one. |
+| **Member** | The default role for an app user. |
+| **Manager** | An app user who runs the family. A family can have several managers. |
+
+**Roles and permissions**
+
+| Action | Member | Manager |
+|---|---|---|
+| View everything in the family's book | Yes | Yes |
+| Add and edit any recipe, person, tradition, or place | Yes | Yes |
+| Delete an item they added | Yes | Yes |
+| Delete an item someone else added | No | Yes |
+| Restore items from the trash and delete them permanently | Their own items | All items |
+| Create or revoke a share link | Create; revoke their own | Create; revoke any |
+| Invite app users | No | Yes |
+| Remove app users (their additions are always transferred, never deleted) | No (they can leave on their own) | Yes |
+| Unlink a person profile from an app user (for example a wrongly claimed profile) | No | Yes |
+| Promote a member to manager, or demote a manager | No | Yes |
+| Rename the family or change its cover | No | Yes |
+| Delete or restore the family | No | Yes |
+
+- At least one manager must always remain. A manager who wants to leave must first make another app user a manager. If they are the only app user, they delete the family instead.
+- When someone joins, they either claim an existing person profile or create a new one (name from Apple on first sign-in, editable). Either way the profile is linked to their account. They can fill in their own bio, photo, and places like any other profile. This is how living family members appear in the book alongside relatives who are not on the app.
+- A person profile linked to an active app user cannot be deleted. Remove the user first (see below).
+
+**Joining a family**
+
+```mermaid
+flowchart TD
+    A[User opens an invite link] --> B[Sign in with Apple]
+    B --> C[Accept invite:<br/>user becomes a member]
+    C --> D[Screen: Is one of these you?<br/>lists profiles with no app user,<br/>with search]
+    D -->|Picks a profile| E[Profile is linked to the user]
+    D -->|None of these| F[New profile created<br/>name from Apple, editable]
+    E --> G[Family book opens]
+    F --> G
+```
+
+- After accepting, the user must either claim an existing profile or create a new one before using the book. The list shows only profiles that have no app user and are not in the trash. Living people are listed first.
+- Linking is a single conditional write, so two people cannot claim the same profile. The second gets a conflict and picks again.
+- If someone claims the wrong profile (for example "Nana"), a manager can unlink it, and the user can pick again.
+- A leaver's old profile stays in the family unlinked (see below).
+- If a leaver rejoins later, they can claim their old profile again.
+
+**When an app user leaves, or a manager removes them**
+
+```mermaid
+flowchart TD
+    A[User taps Leave family] --> B[App shows a summary:<br/>what they added, what will be kept<br/>because others use it, what will be deleted]
+    B --> C{What happens to<br/>their additions?}
+    C -->|Transfer| D[Pick another app user<br/>in the family]
+    C -->|Take with them| E[Pick a manager to receive<br/>anything others still use]
+    D --> F[All their additions are re-attributed<br/>to the chosen user and stay]
+    E --> G[Confirm]
+    G --> H[Items others use are kept<br/>and handed to the manager.<br/>Everything else goes to the trash<br/>for 30 days, then is purged.]
+    F --> I[Membership ends.<br/>Their person profile stays, unlinked.]
+    H --> I
+    M[Manager taps Remove user] --> N[Pick who receives<br/>the user's additions<br/>default: the manager]
+    N --> F
+```
+
+- **Transfer (leaving or removal):** every item the user added (recipes, people, traditions, places, photos, share links) is re-attributed to the chosen app user, who then counts as its creator for permission purposes. All of it stays in the family. The leaver's own person profile stays too, no longer linked to an account.
+- **Take with them (leaving only):** the leaver chooses this only for themselves. A manager can never delete someone's content by removing them.
+- **What counts as "still used by others":** an item the leaver added is kept if an item added by someone else links to it. That covers a recipe's linked people, places, and traditions, a tradition's people and recipe order, a person's places, and photos that others attached to the leaver's recipe. This is applied repeatedly: if a kept item links to another item the leaver added, that one is kept too, so nothing that is kept loses a link. The leaver's own person profile is kept if others' recipes say a recipe is "from" them.
+- **Who receives kept items:** the leaver picks one of the family's managers on the confirmation screen, with the longest-serving manager as the default. A leaving manager must therefore have promoted another manager first (see above).
+- **Everything else the leaver added** (items nobody else uses) moves to the trash. Managers can restore it for 30 days, after which the purge job removes it (4.10).
+- **The confirmation screen shows the split:** how many items will be kept and handed over, and how many will be deleted, grouped by type.
+- **Safe to retry.** The membership is marked as `leaving` while the work runs, and the operation can be re-run if it is interrupted. The membership is deleted last.
+- Because "take with them" keeps everything in use, leaving never breaks a link in someone else's recipe.
 
 ### 4.2 Recipes
 
@@ -200,23 +301,26 @@ There is one AWS account and one stage (`prod`) to start with. A `dev` stage can
   - yield (free text)
   - tags
   - linked people ("from"), traditions, and places
-- Recipes stay close to the original card. Ingredients are kept as free text, without parsing quantities or units.
+- Recipes stay as close to the original card as possible. Ingredients and steps are kept as free text lines, exactly as written, without parsing quantities or units. There are no structured servings, times, or categories in the MVP beyond free-text yield and tags.
+- Each recipe keeps a read-only `rawTranscription` (the model's verbatim output) next to the editable fields. Users edit the fields, never the raw transcription.
 - **Media:** original scan pages (shown next to the text) and dish photos.
 - Each recipe records who created it and who last edited it.
 - The list view supports search and filters by person, tradition, and tag. These run on the device over the loaded family data.
-- Deleting a recipe is a soft delete (a `deletedAt` timestamp), and admins can restore it. *Guards against accidental loss of irreplaceable content.*
+- The person who added a recipe, or any manager, can delete it. It goes to the trash and can be restored for 30 days (see 4.10).
 
 ### 4.3 Scanning (handwriting to text)
 
 - Uses the VisionKit document camera through `react-native-document-scanner-plugin`, which requires an Expo development build.
 - A card can have multiple pages (front and back), up to 4.
 - Each page is resized on the device to about 2000 px on the long edge and compressed as JPEG.
-- **Bedrock Claude Haiku is the default model.** Sonnet is available as a "try harder" retry.
-- **The prompt:**
-  - transcribe the card faithfully
-  - keep archaic terms (e.g., "oleo", "butter the size of an egg")
-  - mark unreadable text with `[?]`
-  - return JSON that matches a Zod schema
+- **Bedrock Claude Haiku 5.5 is the default model.** Sonnet 5.5 is available as a "try harder" retry. Calls go through the US inference profile from `us-east-2`.
+- **The model's job is transcription and formatting only.** Prompt rules:
+  - Copy the text exactly as written: spelling, abbreviations, capitalization, odd measures ("oleo", "butter the size of an egg"), and fractions.
+  - Never add, correct, normalize, convert, reorder, or fill in anything. No quantities, temperatures, times, or steps that are not on the card.
+  - Mark unreadable text as `[?]`. Never guess.
+  - Text that does not fit a field (side notes, margin notes, stray lines) goes into `notes` as written.
+  - First write the complete verbatim `rawTranscription`, then derive the fields from it.
+  - Return JSON that matches a Zod schema, using a forced tool schema, with temperature 0 if the model allows it (to be confirmed in the spike).
 - The review screen shows the original image and the editable draft side by side. Nothing is saved without the user confirming.
 - Each family can make 50 scans per day. This is a configurable cost guardrail.
 - **Web:** upload a photo instead of using the camera. The same server-side pipeline processes it.
@@ -230,7 +334,7 @@ There is one AWS account and one stage (`prod`) to start with. A `dev` stage can
   - bio or story (long text)
   - portrait photo
   - linked places
-  - optional link to a user account (for living people who use the app)
+  - optional link to an app user account. Every app user is linked to exactly one profile: one they claimed when joining, or one created for them. Profiles for people who are not on the app (for example deceased relatives) have no link. When a user leaves, the link is cleared and the profile stays (see 4.1).
 - The profile page lists the person's recipes and traditions. These are computed from the links stored on recipes and traditions.
 - No relationships between people in the MVP. The family tree is deferred.
 - People are **scoped to one family** (see review item 1).
@@ -261,7 +365,7 @@ There is one AWS account and one stage (`prod`) to start with. A `dev` stage can
 - Any member can create a read-only share link for one recipe. The token is random: 128 bits, encoded with base64url.
 - A public route (`GET /share/{token}`) returns the recipe plus short-lived presigned image URLs. The web companion renders the page at `/s/{token}`.
 - Links can be revoked. Expiry is optional and off by default.
-- Shared pages do not show the family's other recipes, member names, or the bios of living people.
+- Shared pages show the recipe and its linked people, places, and traditions. They do not show the family's other recipes or its member list. No special hiding of living people's details.
 
 ### 4.8 Web companion
 
@@ -280,6 +384,12 @@ There is one AWS account and one stage (`prod`) to start with. A `dev` stage can
   - a readable serif for body text
   - a handwriting font for titles and notes, used sparingly and never for long text
   - specific fonts to be chosen in Phase 3
+- **Textures (hybrid approach):**
+  - Phase 0 and 3 start with 3–5 CC0 (public domain) textures: aged paper, leather, tape. Sources to check: ambientCG and Poly Haven. Record each license in `docs/design/`.
+  - Textures are used only through theme tokens (for example `paper.page`, `leather.cover`), never referenced directly by screens. Swapping in photographed family paper later is then a change to one theme file.
+  - Use small, tileable images of about 100–300 KB each, not full-screen images. Use `expo-image` on iOS and CSS backgrounds on the web.
+  - Tint the textures with color tokens rather than baking colors in, so aged and clean pages and different leather colors are cheap.
+  - Later, photograph real paper from the family's own old cookbooks and replace the CC0 files.
 - **Components:**
   - a paper page container
   - a taped scrap of paper (for notes)
@@ -289,6 +399,30 @@ There is one AWS account and one stage (`prod`) to start with. A `dev` stage can
   - support Dynamic Type (iOS text size settings)
   - keep text contrast at WCAG AA, even over textures
   - keep textures subtle
+
+### 4.10 Deleting and the trash
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active
+    Active --> InTrash: creator or manager deletes
+    InTrash --> Active: creator or manager restores (within 30 days)
+    InTrash --> Purged: daily purge job after 30 days<br/>or "delete permanently"
+    Purged --> [*]
+```
+
+- **Who can delete:** the person who added an item can delete it, and any manager can delete anything. This applies to recipes, people, traditions, places, and the photos on them. Only managers can delete the whole family. A person profile linked to an active app user cannot be deleted until that user is removed.
+- **Trash:** deleting sets `deletedAt` and `purgeAfter` (30 days later). Trashed items disappear from the normal book. A member sees the items they added in a trash screen, where they can restore them. Managers see everything in the family's trash.
+- **Permanent delete now:** whoever may restore an item can also choose "delete permanently" for it, which skips the wait.
+- **Purge job:** an EventBridge Scheduler rule runs a Lambda daily. It finds expired items through a trash index (see 5.2), then:
+  - removes the item from DynamoDB
+  - deletes the item's images from S3, including all stored versions, so the files are really gone
+  - removes the item's ID from other items' link lists (for example a deleted person is removed from a recipe's "from" list). The recipe itself stays.
+- **Deleting a family:** goes to the trash for 30 days. During that time other members can no longer see it, and managers see it under "Recently deleted" and can restore it. After 30 days, the purge job removes all of the family's data (items, memberships, invites, share links, and every image under its S3 prefix).
+- **Items from a departed user:** when someone leaves and chooses to take their additions with them, the items nobody else uses are trashed in the same way, with the same 30-day window. Items others still use are kept and handed to a manager (4.1).
+- **Links to a deleted item:** before an ordinary delete, the app shows how many other items link to it. When the item is later purged, those links are removed. Nothing else in the linked items changes.
+- **Share links:** trashing a recipe disables its share links immediately. Purging deletes them.
+- **Backups:** DynamoDB point-in-time recovery keeps up to 35 days of history, so a purged item can still be recovered from backup for a while. This is a safety net, not a feature. To make a deletion final sooner, turn off point-in-time recovery, which would also remove the protection against corruption or bugs. We keep it on.
 
 ## 5. Data model
 
@@ -329,11 +463,15 @@ erDiagram
         string coverStyle
         uuid createdBy
         datetime createdAt
+        datetime deletedAt
+        datetime purgeAfter
     }
     MEMBERSHIP {
         uuid familyId PK
         uuid userId PK
-        string role "admin|member"
+        string role "manager|member"
+        string status "active|leaving"
+        uuid personId "linked person profile; empty until chosen"
         datetime joinedAt
     }
     INVITE {
@@ -347,6 +485,7 @@ erDiagram
         uuid id PK
         uuid familyId
         string title
+        string rawTranscription "read-only, from scan"
         list ingredients
         list steps
         string notes
@@ -359,6 +498,7 @@ erDiagram
         uuid updatedBy
         datetime updatedAt
         datetime deletedAt
+        datetime purgeAfter
     }
     PERSON {
         uuid id PK
@@ -370,7 +510,10 @@ erDiagram
         int deathYear
         string bio
         list placeIds
-        uuid userId "optional"
+        uuid userId "linked app user; empty for non-app people"
+        uuid createdBy
+        datetime deletedAt
+        datetime purgeAfter
     }
     TRADITION {
         uuid id PK
@@ -380,6 +523,9 @@ erDiagram
         string story
         list personIds
         list recipeOrder
+        uuid createdBy
+        datetime deletedAt
+        datetime purgeAfter
     }
     PLACE {
         uuid id PK
@@ -388,6 +534,9 @@ erDiagram
         float lat
         float lng
         string note
+        uuid createdBy
+        datetime deletedAt
+        datetime purgeAfter
     }
     MEDIA {
         uuid id PK
@@ -397,6 +546,7 @@ erDiagram
         string kind "scan|photo|portrait"
         string s3Key
         int page
+        uuid createdBy
     }
     SCAN_JOB {
         uuid id PK
@@ -443,6 +593,11 @@ erDiagram
 | Scan counter | `FAMILY#<fid>` | `SCANCOUNT#<yyyy-mm-dd>` (TTL 2 days) | — | — |
 | Invite | `INVITE#<code>` | `META` (TTL at expiry) | — | — |
 | ShareLink | `SHARE#<token>` | `META` | `FAMILY#<fid>` | `SHARE#<recipeId>` |
+| Trash marker (added to any trashed Family, Recipe, Person, Tradition, or Place) | same as the item | same as the item | `TRASH` | `<purgeAfter ISO date>#<fid>#<type>#<id>` |
+
+**Trash index:** when an item is deleted, the app sets `deletedAt` and `purgeAfter` on it and fills in the two GSI1 attributes above. When it is restored, those attributes are removed. The purge job queries `GSI1PK = TRASH` for sort keys up to today's date. All trashed items share one index partition, which is fine at this scale (a handful of items at a time).
+
+**Normal reads skip trashed items.** The book query (pattern 3) filters out anything with a `deletedAt`. The trash screen reads only the trashed items, and shows a member only the ones they added (`createdBy`).
 
 ### 5.3 Access patterns
 
@@ -458,6 +613,12 @@ erDiagram
 | 8 | List a family's share links | GSI1 `FAMILY#<fid>` begins_with `SHARE#` |
 | 9 | Map user to Cognito sub | GSI1 `COGNITO#<sub>` |
 | 10 | Enforce the daily scan limit | UpdateItem ADD on `SCANCOUNT#<date>` with a condition `< limit` |
+| 11 | Find expired trash for the purge job | GSI1 `TRASH`, sort key less than or equal to today's date |
+| 12 | Show a family's trash | Query `FAMILY#<fid>` and keep items with `deletedAt`; members see only their own (`createdBy`), managers see all |
+| 13 | Preview what a leaving user added (kept vs deleted) | Query `FAMILY#<fid>`; split the user's items (`createdBy = <uid>`) into "used by others" (referenced by items someone else added, repeated until nothing changes) and "not used" |
+| 14 | Transfer, or keep-and-trash, everything a user added | Same query, then batched updates (`createdBy` rewritten, or trash markers added to the unused items). Idempotent, so it can be re-run if interrupted. |
+| 15 | Show a manager their trashed families | Pattern 1 for the families I belong to, then GetItem on each `FAMILY#<fid>` / `META`, keeping those with `deletedAt` where my role is manager |
+| 16 | Claim an existing person profile when joining | TransactWrite: set `userId` on the Person with the condition "no `userId` and not trashed", and set `personId` on my Membership. Fails with a conflict if someone else got there first. |
 
 **Why links are stored as ID lists:** a family book is small, so the client loads it with one query (pattern 3) and works out reverse links on the device (for example "Nana's recipes"). That means no separate items for each link and no extra indexes.
 
@@ -477,35 +638,49 @@ radici-media-<account>/
 - **Lifecycle rules:**
   - abort incomplete multipart uploads after 1 day
   - delete unclaimed `scans/` objects after 30 days (marked by tags on unclaimed scans)
-- Versioning is enabled, so images that are deleted or overwritten by mistake can be recovered.
+  - expire old (non-current) versions after 30 days, which covers images that were replaced by mistake
+- Versioning is enabled, so images that are overwritten by mistake can be recovered. The purge job (4.10) deletes every version of an image when its item is permanently removed.
 
 ## 6. API surface (v1)
 
 All routes are under `/v1`. All routes need a Cognito JWT except those marked **public**. Every request and response body is validated with Zod schemas from `packages/shared`.
 
+In the Auth column, **member** means any app user in the family (managers included). **manager** means a user with the manager role. **creator or manager** means the user recorded as `createdBy` on the item, or any manager. **self or manager** means the user named in the path, or any manager.
+
 | Method | Path | Purpose | Auth |
 |---|---|---|---|
 | GET | `/me` | Get or create the current user | JWT |
 | PATCH | `/me` | Update display name | JWT |
-| GET | `/families` | My families | JWT |
-| POST | `/families` | Create a family (caller becomes admin) | JWT |
-| GET | `/families/{fid}` | Family metadata and members | member |
+| GET | `/families` | My families. Managers also get families they deleted in the last 30 days, flagged as deleted. | JWT |
+| POST | `/families` | Create a family (caller becomes manager) | JWT |
+| GET | `/families/{fid}` | Family metadata, app users with roles | member |
 | GET | `/families/{fid}/book` | Everything in the family (recipes, people, traditions, places) | member |
-| PATCH | `/families/{fid}` | Rename or change the cover | admin |
-| DELETE | `/families/{fid}/members/{uid}` | Remove a member | admin (or self) |
-| POST | `/families/{fid}/invites` | Create an invite code | admin |
-| POST | `/invites/{code}/accept` | Join a family | JWT |
-| POST / PATCH / DELETE | `/families/{fid}/recipes[/{id}]` | Create, update, or delete a recipe | member |
-| POST / PATCH / DELETE | `/families/{fid}/people[/{id}]` | Create, update, or delete a person | member |
-| POST / PATCH / DELETE | `/families/{fid}/traditions[/{id}]` | Create, update, or delete a tradition | member |
-| POST / PATCH / DELETE | `/families/{fid}/places[/{id}]` | Create, update, or delete a place | member |
+| PATCH | `/families/{fid}` | Rename or change the cover | manager |
+| PATCH | `/families/{fid}/members/{uid}` | Promote to manager or demote to member (`{ role }`) | manager |
+| GET | `/families/{fid}/members/{uid}/additions` | What a user added: counts of items that would be kept (used by others) and items that would be deleted, grouped by type | self or manager |
+| DELETE | `/families/{fid}/members/{uid}?additions=transfer&transferTo={uid2}` | Leave (when `uid` is yourself) or remove a user. Everything they added is re-attributed to `uid2`. | self or manager |
+| DELETE | `/families/{fid}/members/me?additions=delete&keepWith={managerUid}` | Leave and take your additions with you. Items others use are kept and handed to `keepWith` (must be a manager); the rest is trashed. Only allowed for yourself; any attempt to use `additions=delete` on another user is rejected (403). | self |
+| PUT | `/families/{fid}/members/me/profile` | After joining, link to an existing person profile (`{ personId }`) or create a new one (`{ create: { name } }`). Conflict (409) if the profile is already linked. | member |
+| DELETE | `/families/{fid}/people/{id}/link` | Unlink a person profile from an app user (for example a wrong claim) | manager |
+| DELETE | `/families/{fid}` | Move the family to the trash | manager |
+| POST | `/families/{fid}/restore` | Restore a trashed family (within 30 days) | manager |
+| POST | `/families/{fid}/invites` | Create an invite code | manager |
+| POST | `/invites/{code}/accept` | Join a family as a member (the next step is `PUT .../members/me/profile`) | JWT |
+| POST / PATCH | `/families/{fid}/recipes[/{id}]` | Create or update a recipe | member |
+| POST / PATCH | `/families/{fid}/people[/{id}]` | Create or update a person | member |
+| POST / PATCH | `/families/{fid}/traditions[/{id}]` | Create or update a tradition | member |
+| POST / PATCH | `/families/{fid}/places[/{id}]` | Create or update a place | member |
+| DELETE | `/families/{fid}/{recipes\|people\|traditions\|places}/{id}` | Move an item to the trash. A person linked to an active app user is rejected (409). | creator or manager |
+| GET | `/families/{fid}/trash` | List trashed items (members see their own, managers see all) | member |
+| POST | `/families/{fid}/trash/{type}/{id}/restore` | Restore a trashed item | creator or manager |
+| DELETE | `/families/{fid}/trash/{type}/{id}` | Delete a trashed item permanently now | creator or manager |
 | POST | `/families/{fid}/media` | Get a presigned PUT URL for a photo | member |
 | GET | `/families/{fid}/media/{id}/url` | Get a presigned GET URL | member |
 | POST | `/families/{fid}/scans` | Start a scan; returns presigned PUT URLs | member |
 | GET | `/families/{fid}/scans/{id}` | Scan status and draft | member |
 | POST | `/families/{fid}/scans/{id}/retry` | Retry the scan (optionally with `model: "sonnet"`) | member |
 | POST | `/families/{fid}/recipes/{id}/shares` | Create a share link | member |
-| DELETE | `/families/{fid}/shares/{token}` | Revoke a share link | member |
+| DELETE | `/families/{fid}/shares/{token}` | Revoke a share link | creator or manager |
 | GET | `/share/{token}` | Read the shared recipe | **public** |
 
 ### Errors
@@ -549,9 +724,10 @@ Error responses use this JSON shape:
 | Auth | Cognito User Pool (Essentials) with Sign in with Apple | 10,000 free monthly active users |
 | API | API Gateway HTTP API with a JWT authorizer | |
 | Compute | Lambda, Node.js 22, arm64, TypeScript bundled with esbuild | Powertools for AWS Lambda (TypeScript) for logs, metrics, and tracing |
-| AI / OCR | Bedrock Claude Haiku 5.5 (global inference profile), Sonnet for retries | Costs roughly $0.001–0.02 per scan. Confirm model availability in the spike. |
+| AI / OCR | Bedrock Claude Haiku 5.5 via the US inference profile (`us.anthropic.claude-haiku-5-5`), Sonnet 5.5 for retries | Costs roughly $0.001–0.02 per scan. The Lambda role needs `bedrock:InvokeModel` on the profile and on the underlying models in each destination region. |
 | Database | DynamoDB on-demand, single table, PITR (point-in-time recovery) | |
 | File storage | S3 (private, versioned) with presigned URLs | |
+| Scheduled jobs | EventBridge Scheduler triggering the daily purge Lambda | Free at this volume |
 | Web hosting | S3 and CloudFront (free flat-rate plan) | |
 | Infrastructure as code | AWS CDK v2 (TypeScript) | |
 | Monorepo | pnpm workspaces | |
@@ -623,6 +799,11 @@ In plain English:
 | Paid tiers and visibility rules | A decision to open the app beyond the family |
 | Separate `dev` AWS stage | A second contributor joins, or a bad deploy hits the family |
 | Error tracking (Sentry) | More than about 25 users, or bugs that can't be reproduced from CloudWatch logs |
+| Data export (full family backup as files) | A family asks to take their data out, or before opening the app beyond family |
+| Moving leave/transfer processing to a background worker | A family has more than about 1,000 items, or leaving takes more than about 10 seconds |
+| Manager removal that deletes a user's content | A real need arises, for example removing a bad actor's content in bulk (managers can already delete items one at a time) |
+| Invites tied to a specific person profile ("invite for Aunt Maria") | People claim the wrong profile more than once |
+| Own photographed paper textures replacing CC0 | The core app works and the look needs more character |
 
 ## 10. Implementation phases
 
@@ -647,35 +828,82 @@ Arrows point from a phase to the phases that depend on it. Phases 5–8 can be b
 
 | Phase | Goal | Deliverables | Done when |
 |---|---|---|---|
-| **0. Spikes** | Remove the biggest unknowns first | (a) `spikes/ocr-eval`: 15–20 real family cards run through Haiku and Sonnet; accuracy notes; prompt v1. (b) Expo development build with Cognito sign-in page and Apple sign-in. (c) Visual mockups of 3 screens. | Haiku accuracy is acceptable (or the fallback is chosen); sign-in works on a real iPhone; style direction is agreed |
-| **1. Foundations** | A skeleton that deploys | AWS account and budget alerts, Apple Developer account, pnpm monorepo, CDK bootstrap, empty stack, CI (typecheck, lint, test) | `cdk deploy` creates the stack; CI is green |
-| **2. Auth and families** | Family members can get in | Cognito with Apple, `/me`, create family, invites, membership checks, family switcher | Two real users join the same family through an invite |
-| **3. Design system** | The cookbook look, built once | Theme tokens, fonts, paper, scrap, and cover components, accessibility check | Components render on iOS and web with Dynamic Type |
-| **4. Recipes and photos** | The core value without scanning | Create, edit, and delete recipes; photo upload; list and search; soft delete | A family enters 5 recipes by hand with photos |
+| **0. Spikes** | Remove the biggest unknowns first | See the Phase 0 checklist below. | See the go/no-go list below |
+| **1. Foundations** | A skeleton that deploys | AWS account and budget alerts, Apple Developer account, pnpm monorepo, CDK bootstrap (`us-east-2`), empty stack, CI (typecheck, lint, test) | `cdk deploy` creates the stack; CI is green |
+| **2. Auth and families** | Family members can get in | Cognito with Apple, `/me`, create family, invites, join with "is one of these you?" profile claiming, roles (member/manager, promote/demote, unlink a profile), leave with transfer or take-with-me (keeping what others use), manager removal (transfer only), membership checks, family switcher | Two real users join the same family through an invite, one by claiming an existing profile; one leaves with "transfer" and everything stays; another leaves with "take with me" and only unused items land in the trash while items others use stay with a manager |
+| **3. Design system** | The cookbook look, built once | Theme tokens, fonts, CC0 textures behind tokens, paper, scrap, and cover components, accessibility check | Components render on iOS and web with Dynamic Type |
+| **4. Recipes and photos** | The core value without scanning | Create and edit recipes; photo upload; list and search; delete by creator or manager, trash, restore, and the purge job | A family enters 5 recipes by hand with photos; a deleted recipe can be restored, and an expired one is purged with its images |
 | **5. Scanning** | The headline feature | Scanner, presigned uploads, scan Lambda and Bedrock, polling, review screen, scan limit | 10 real cards scanned and saved with only minor edits |
 | **6. People, places, and map** | Legacy profiles | Person profiles, geocoding, iOS map | Nana's profile links her recipes and Youngstown on the map |
 | **7. Traditions** | Food in context | Tradition pages linking recipes and people | "Seven Fishes" chapter exists with its recipes |
 | **8. Sharing and web** | Reach beyond the phone | Share tokens, public page, Expo web build deployed to CloudFront | A non-user opens a shared recipe in a browser |
 | **9. Family beta** | Real use | TestFlight external group, feedback loop, backup restore drill | The family uses it through one holiday season |
 
+### Phase 0 checklist
+
+**Accounts and lead time (start these on day one)**
+
+- [ ] Apple Developer Program enrollment ($99). Approval can take days, and the sign-in spike needs it. Use a personal Apple ID, not a work account.
+- [ ] Personal AWS account (not a work account), with Budgets alerts at $5 and $20 and a CLI profile set to `us-east-2`. Check whether it is on the free plan or the paid plan.
+- [ ] Bedrock test call to Haiku 5.5 through the US inference profile from `us-east-2`. The first call subscribes the account to the Anthropic model through the Marketplace, which needs a payment method and can take up to about 15 minutes. If the Haiku 4.5 fallback is used, the Anthropic use-case form is also required.
+- [ ] Mac and Xcode that support the iOS version on your iPhone, for a development build on a real phone.
+- [ ] Add `spikes/ocr-eval` image and results folders to `.gitignore` **before** adding any family images.
+- [ ] Check that the name "Radici" is available in App Store Connect.
+
+**Scanning evaluation (`spikes/ocr-eval`)**
+
+- [ ] 15–20 real family cards, photographed with the same VisionKit scanner the app will use.
+- [ ] A hand-typed answer key for at least 8–10 of them.
+- [ ] A variety of cards: printed and handwritten, clean and faded, ink bleed-through, stains, two-sided, Italian terms, fractions, margin notes, index cards and notebook pages.
+- [ ] The same cards tested at original size, about 2000 px, and about 1500 px, to see what resizing costs in accuracy.
+- [ ] Models: Haiku 5.5 and Sonnet 5.5, with Apple's on-device Vision as a free baseline.
+- [ ] Metrics: word and character error rate, **invented content** (words or numbers in the output that are not in the answer key), how often `[?]` is used, valid JSON rate, time, tokens, and cost per card.
+- [ ] Prompt v1 with the transcribe-only rules from 4.3, checked for whether it ever "improves" a recipe (fixes spelling, adds a missing step, converts a unit).
+- [ ] Check whether temperature 0 and forced tool-schema output work with these models.
+- [ ] Pass bar, agreed **before** running: no invented ingredients, quantities, or steps in spot checks, and a low word error rate on legible cards. Exact numbers to be set before the first run.
+
+**Sign-in spike**
+
+- [ ] Expo development build on a real iPhone, which also includes the scanner plugin, so one build tests both.
+- [ ] Apple setup: App ID `com.edkiernan.radici` with Sign in with Apple, Services ID `com.edkiernan.radici.auth`, a key (`.p8`, downloadable once, store it safely), Team ID, and a return URL of `https://<prefix>.auth.us-east-2.amazoncognito.com/oauth2/idpresponse`.
+- [ ] Cognito user pool with a prefix domain and Apple as the identity provider.
+- [ ] Test the `radici://` redirect, token refresh, and `identity_provider=SignInWithApple` to skip the picker screen.
+- [ ] Apple only sends the user's name on the first sign-in, so make sure it is saved. Some users hide their email behind Apple's relay address.
+- [ ] Decide whether the native Apple button (`expo-apple-authentication`) is needed. App Review requires it only if other third-party sign-ins are added.
+
+**Design**
+
+- [ ] Mockups of 3 screens: the bookshelf of families, a recipe page next to its scan, and a person profile.
+- [ ] Shortlist of fonts, and 3–5 CC0 textures with licenses recorded in `docs/design/`.
+- [ ] A legibility check, ideally with an older relative.
+
+**Go / no-go at the end of Phase 0**
+
+- The scan accuracy bar is met, or a fallback is chosen (a different model, or typed entry with the image alongside).
+- Sign-in works on a real iPhone.
+- The visual direction is agreed.
+- The bundle ID is confirmed. It cannot change after the first upload to App Store Connect.
+
 ## 11. Risks
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
 | The AI misreads faded cursive or "invents" words | Medium | High (a family recipe is changed) | Keep the original image, flag unreadable words with `[?]`, require review before saving, offer a Sonnet retry, and validate in the Phase 0 spike |
-| Haiku 5.5 not available in the chosen region | Low–Medium | Low | Use a global inference profile; fall back to Haiku 4.5 or Nova |
+| Haiku 5.5 not available through the US inference profile | Low | Low | Fall back to Sonnet 5.5, Haiku 4.5 (needs the Anthropic use-case form), or Nova. Check IAM covers all destination regions. |
 | The Apple + Cognito + Expo sign-in setup is fiddly | Medium | Medium | Phase 0 spike, before any other feature work |
 | Aged textures hurt readability for older relatives | Medium | Medium | Accessibility check in Phase 3, Dynamic Type support, subtle textures |
-| Accidental deletion of irreplaceable content | Low | High | Soft delete, DynamoDB point-in-time recovery, S3 versioning, a restore drill in Phase 9 |
+| Accidental or mistaken deletion of irreplaceable content | Low | High | Delete limited to the item's creator or a manager, 30-day trash with restore, DynamoDB point-in-time recovery (35 days), S3 versioning for replaced images, and a restore drill in Phase 9 |
+| Someone leaves and takes shared family content with them | Medium | High (the leaver may have added most of the family's recipes) | Anything other members still use is always kept and handed to a manager. The leave screen shows the kept and deleted counts, deleted items sit in the trash for 30 days, managers can restore them, and managers can never delete content by removing a user. |
+| A user claims the wrong person profile when joining | Low–Medium | Medium | Claiming is conditional (one user per profile), only unlinked profiles are listed, and a manager can unlink a profile. Invites tied to a profile are a deferred option. |
+| The model quietly "improves" a recipe while transcribing | Medium | High | Transcribe-only prompt, a verbatim `rawTranscription` kept next to the editable fields, mandatory review, and an invented-content metric in the Phase 0 spike |
+| The purge job deletes the wrong thing | Low | High | 30-day delay, deleting only items already in the trash, unit tests on the purge logic, and a dry-run mode for the first runs |
 | Runaway Bedrock or AWS costs | Low | Medium | Scan limit, API throttling, Budgets alerts |
 | Expo cloud build queues are slow on the free tier | Medium | Low | Build locally with Xcode |
 | Single maintainer on scanner plugin | Low | Medium | Thin wrapper behind a `scanDocument()` interface in the app so the plugin can be swapped out |
 
 ## 12. Open questions
 
-1. **What happens to content when a member leaves or a family is deleted?** Proposed default: content stays with the family; deleting a family requires admin action plus a 30-day soft delete; export comes later.
-2. **Privacy for living people:** should bios or birth years of living people be hidden from share pages? Proposed default: share pages never show Person details beyond the name.
-3. **Which fonts and visual assets?** Make or photograph real paper textures (personal and authentic) or use licensed stock?
-4. **Bundle ID and app name:** `com.<you>.radici`, display name "Radici"?
-5. **AWS region:** proposed `us-east-1` for the widest Bedrock model availability.
-6. **Recipe fields:** confirm "close to the card" (free-text ingredients, no structured times or servings) for the MVP.
+Resolved questions are listed under "Decisions locked" at the top. These remain:
+
+1. **Domain.** Kept open. For now there is no custom domain, so share links use the default CloudFront address. The bundle ID `com.edkiernan.radici` does not depend on this.
+2. **Fonts.** Kept open. Which serif and handwriting fonts? To be shortlisted in Phase 0.
